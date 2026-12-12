@@ -1,1091 +1,757 @@
 # ============================================================
-# Bitcoin Masters - Revised Streamlit Dashboard
+# Bitcoin Masters - Streamlit dashboard (v2)
+# Data: Yahoo Finance via yfinance (ingestion unchanged)
 # ============================================================
-
-# -----------------------------
-# Import libraries
-# -----------------------------
-import warnings
-warnings.filterwarnings("ignore")
+from urllib.request import urlopen
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
 import streamlit as st
-
-import plotly.express as px
 import plotly.graph_objects as go
-
-import matplotlib.pyplot as plt
-from PIL import Image
-from urllib.request import urlopen
-
+from plotly.subplots import make_subplots
 from scipy import stats
-from sklearn.linear_model import LinearRegression
-from statsmodels.tsa.stattools import adfuller
-from statsmodels.graphics.tsaplots import plot_acf
+from statsmodels.tsa.stattools import acf, adfuller
 from statsmodels.tsa.seasonal import seasonal_decompose
 
 
-# -----------------------------
-# Streamlit page configuration
-# -----------------------------
-st.set_page_config(
-    page_title="Bitcoin Masters",
-    page_icon="₿",
-    layout="wide"
-)
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+st.set_page_config(page_title="Bitcoin Masters", page_icon="₿", layout="wide")
+
+TICKER = "BTC-USD"
+HISTORY_PERIOD = "10y"
+TRADING_DAYS = 365  # crypto trades every day, so annualise with 365 rather than 252
+LOGO_URL = "https://s2.coinmarketcap.com/static/img/coins/64x64/1.png"
+
+PAGES = ["Home", "Exploratory Data Analysis", "Time Series Analysis", "Models"]
+EDA_OPTIONS = [
+    "Volume Analysis",
+    "Yearly Trends",
+    "Quarterly Trends",
+    "Regression Analysis",
+    "Volatility Analysis",
+    "Returns Analysis",
+    "Drawdown Analysis",
+]
+TS_OPTIONS = ["QQ Plot", "Lag Plot", "ACF Plot", "Seasonality", "Stationarity"]
+QUARTERS = {
+    "Q1 (Jan-Mar)": (1, 3),
+    "Q2 (Apr-Jun)": (4, 6),
+    "Q3 (Jul-Sep)": (7, 9),
+    "Q4 (Oct-Dec)": (10, 12),
+}
 
 
-# -----------------------------
-# Helper functions
-# -----------------------------
-@st.cache_data
+# ------------------------------------------------------------
+# Data loading
+# ------------------------------------------------------------
+@st.cache_data(ttl=3600, show_spinner="Fetching Bitcoin data from Yahoo Finance...")
 def load_btc_data():
-    """
-    Load Bitcoin historical data from Yahoo Finance.
-    The result is cached to make the Streamlit app faster.
-    """
-    ticker_symbol = "BTC-USD"
-
-    data = yf.Ticker(ticker_symbol).history(period="10y").reset_index()
-
+    """Stream BTC-USD history from Yahoo Finance. Cache refreshes hourly."""
+    data = yf.Ticker(TICKER).history(period=HISTORY_PERIOD).reset_index()
     if data.empty:
         raise ValueError("No data was returned from Yahoo Finance.")
-
     data["Date"] = pd.to_datetime(data["Date"]).dt.tz_localize(None)
-
-    data = data[["Date", "Open", "High", "Low", "Close", "Volume"]]
-    data = data.dropna()
-
-    data.set_index("Date", inplace=True)
-    data.sort_index(inplace=True)
-
-    return data
+    data = data[["Date", "Open", "High", "Low", "Close", "Volume"]].dropna()
+    return data.set_index("Date").sort_index()
 
 
-def filter_by_date(data, start_date, end_date):
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_logo_bytes(url):
+    """Fetch the logo once a day; a failure just hides the image."""
+    try:
+        with urlopen(url, timeout=5) as response:
+            return response.read()
+    except Exception:
+        return None
+
+
+def add_derived_columns(data):
     """
-    Filter data using selected start and end dates.
+    Compute returns and moving averages on the FULL series, so rolling
+    windows never reset when the user changes the date filter.
     """
-    start_date = pd.to_datetime(start_date)
-    end_date = pd.to_datetime(end_date)
-
-    return data.loc[(data.index >= start_date) & (data.index <= end_date)].copy()
-
-
-def get_available_years(data):
-    """
-    Return sorted unique years available in the dataset.
-    """
-    return sorted(data.index.year.unique())
+    out = data.copy()
+    out["Daily Return"] = out["Close"].pct_change()
+    out["Log Return"] = np.log(out["Close"]).diff()
+    out["SMA 50"] = out["Close"].rolling(50).mean()
+    out["SMA 200"] = out["Close"].rolling(200).mean()
+    return out
 
 
-def plot_price_trend(data, title="Bitcoin Close Price Trend"):
-    """
-    Create a Plotly line chart for Bitcoin closing price.
-    """
-    fig = go.Figure()
+# ------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------
+def filter_by_date(data, start, end):
+    start, end = pd.Timestamp(start), pd.Timestamp(end)
+    return data.loc[(data.index >= start) & (data.index <= end)]
 
-    fig.add_trace(
-        go.Scatter(
-            x=data.index,
-            y=data["Close"],
-            mode="lines",
-            name="Bitcoin Close Price",
-            line=dict(width=2),
-        )
-    )
 
+def drawdown_series(close):
+    """Fractional drop from the running peak (0 at a new high, negative otherwise)."""
+    return close / close.cummax() - 1
+
+
+def annualised_volatility(log_returns):
+    clean = log_returns.dropna()
+    if len(clean) < 2:
+        return np.nan
+    return clean.std(ddof=1) * np.sqrt(TRADING_DAYS)
+
+
+def rolling_volatility(log_returns, window):
+    return log_returns.rolling(window).std(ddof=1) * np.sqrt(TRADING_DAYS)
+
+
+def fmt_usd(x, decimals=2):
+    return "–" if pd.isna(x) else f"${x:,.{decimals}f}"
+
+
+def fmt_pct(x, signed=True):
+    if pd.isna(x):
+        return "–"
+    return f"{x:+.2%}" if signed else f"{x:.2%}"
+
+
+def delta_pct(x):
+    """Delta argument for st.metric: None hides the delta entirely."""
+    return None if pd.isna(x) else fmt_pct(x)
+
+
+def style_fig(fig, title=None, y_title=None, x_title="Date", height=480):
     fig.update_layout(
+        template="plotly_dark",
         title=title,
-        xaxis_title="Date",
-        yaxis_title="Price ($)",
-        xaxis_showgrid=True,
-        yaxis_showgrid=True,
-        plot_bgcolor="black",
-        paper_bgcolor="black",
-        font=dict(color="white"),
+        xaxis_title=x_title,
+        yaxis_title=y_title,
         hovermode="x unified",
+        height=height,
+        margin=dict(l=20, r=20, t=60, b=20),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
     )
-
     return fig
 
 
-def calculate_returns(data):
-    """
-    Add daily percentage returns and log returns.
-    """
-    data = data.copy()
-    data["Daily Return"] = data["Close"].pct_change()
-    data["Log Return"] = np.log(data["Close"] / data["Close"].shift(1))
-    return data
+def show(fig):
+    # If your Streamlit version warns about this argument, change it in this one place.
+    st.plotly_chart(fig, use_container_width=True)
 
 
-def run_linear_regression(data):
-    """
-    Run simple linear regression using time steps as the independent variable
-    and Bitcoin closing price as the dependent variable.
-    """
-    X = np.arange(len(data)).reshape(-1, 1)
-    y = data["Close"].values.reshape(-1, 1)
-
-    model = LinearRegression()
-    model.fit(X, y)
-
-    predictions = model.predict(X)
-
-    results = {
-        "Coefficient": model.coef_[0][0],
-        "Intercept": model.intercept_[0],
-        "R-squared": model.score(X, y),
-    }
-
-    return X, y, predictions, results
+def year_selector(data, key):
+    years = sorted({int(y) for y in data.index.year})
+    return st.selectbox("Select year", years, index=len(years) - 1, key=key)
 
 
-def moving_average_forecast(data, window=30):
-    """
-    Simple moving average baseline.
-    """
-    data = data.copy()
-    data[f"MA_{window}"] = data["Close"].rolling(window=window).mean()
-    return data
-
-
-# -----------------------------
+# ------------------------------------------------------------
 # Load data
-# -----------------------------
+# ------------------------------------------------------------
 try:
     btc = load_btc_data()
 except Exception as e:
-    st.error("Failed to load Bitcoin data. Please check your internet connection or Yahoo Finance availability.")
+    st.error("Failed to load Bitcoin data. Check your internet connection or Yahoo Finance availability.")
     st.exception(e)
     st.stop()
 
-
-btc_with_returns = calculate_returns(btc)
-available_years = get_available_years(btc)
+full = add_derived_columns(btc)
 
 
-# -----------------------------
-# Sidebar
-# -----------------------------
+# ------------------------------------------------------------
+# Sidebar: navigation and the date filter used by EVERY page
+# ------------------------------------------------------------
 st.sidebar.title("Navigation")
-
-page = st.sidebar.selectbox(
-    "Select a Page",
-    [
-        "Home",
-        "Exploratory Data Analysis",
-        "Time Series Analysis",
-        "Models",
-    ],
-)
+page = st.sidebar.selectbox("Select a page", PAGES)
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("Date Filter")
+st.sidebar.subheader("Date range")
 
-default_start = btc.index.min().date()
-default_end = btc.index.max().date()
+data_min = btc.index.min().date()
+data_max = btc.index.max().date()
+start_date = st.sidebar.date_input("Start date", value=data_min, min_value=data_min, max_value=data_max)
+end_date = st.sidebar.date_input("End date", value=data_max, min_value=data_min, max_value=data_max)
 
-selected_start_date = st.sidebar.date_input("Start Date", default_start)
-selected_end_date = st.sidebar.date_input("End Date", default_end)
+if start_date > end_date:
+    st.sidebar.error("Start date must be on or before the end date.")
+    st.stop()
 
-filtered_btc = filter_by_date(btc, selected_start_date, selected_end_date)
-
-if filtered_btc.empty:
+view = filter_by_date(full, start_date, end_date)
+if view.empty:
     st.warning("No data available for the selected date range.")
     st.stop()
 
+st.sidebar.markdown("---")
+st.sidebar.download_button(
+    "Download selected range (CSV)",
+    data=view[["Open", "High", "Low", "Close", "Volume"]].to_csv().encode("utf-8"),
+    file_name=f"btc_{start_date}_{end_date}.csv",
+    mime="text/csv",
+)
 
-# -----------------------------
-# App title
-# -----------------------------
 st.title("Bitcoin Masters")
 
 
 # ============================================================
-# Home Page
+# Home
 # ============================================================
-if page == "Home":
-    st.header("Home Page")
-    st.subheader("Welcome to the home of all things crypto.")
+def page_home(view, full):
+    st.header("Home")
 
-    col1, col2 = st.columns([1, 4])
-
-    with col1:
-        st.write("Bitcoin ($)")
-        try:
-            image_btc = Image.open(
-                urlopen("https://s2.coinmarketcap.com/static/img/coins/64x64/1.png")
-            )
-            st.image(image_btc, width=80)
-        except Exception:
-            st.info("Bitcoin logo could not be loaded.")
-
-    with col2:
+    left, right = st.columns([1, 5])
+    with left:
+        logo = load_logo_bytes(LOGO_URL)
+        if logo:
+            st.image(logo, width=72)
+        st.caption("Bitcoin (BTC-USD)")
+    with right:
+        st.subheader("Welcome to the home of all things crypto.")
         st.markdown(
-            """
-            Bitcoin is one of the most widely observed digital assets in the world.
-            This dashboard explores its historical price movement, trading volume,
-            volatility, time series behaviour, and basic modelling patterns.
-            """
+            "Bitcoin is one of the most widely observed digital assets in the world. "
+            "This dashboard explores its historical price movement, trading volume, "
+            "volatility, time series behaviour and simple forecasting baselines."
         )
 
-    st.markdown("---")
+    close = view["Close"]
+    latest = close.iloc[-1]
+    change_1d = close.iloc[-1] / close.iloc[-2] - 1 if len(close) > 1 else np.nan
+    range_return = close.iloc[-1] / close.iloc[0] - 1
+    max_drawdown = drawdown_series(close).min()
+    volatility = annualised_volatility(view["Log Return"])
+    year_ago = full.index.max() - pd.Timedelta(days=365)
+    high_52w = full.loc[full.index > year_ago, "Close"].max()
 
-    show_more_rows = st.checkbox("Show More Rows")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Latest close", fmt_usd(latest), delta_pct(change_1d))
+    c2.metric("Return over range", fmt_pct(range_return))
+    c3.metric("Max drawdown in range", fmt_pct(max_drawdown, signed=False))
+    c4.metric("Annualised volatility", fmt_pct(volatility, signed=False))
+    c5.metric("52-week high", fmt_usd(high_52w, 0), delta_pct(latest / high_52w - 1))
+    st.caption(
+        "The latest candle is still forming until midnight UTC. The 52-week high uses the full "
+        "dataset, not just the selected range."
+    )
 
-    with st.expander("Recent Bitcoin Data", expanded=True):
-        if show_more_rows:
-            st.dataframe(filtered_btc)
-        else:
-            st.dataframe(filtered_btc.tail(5))
+    st.divider()
 
-    st.header("Bitcoin Price Trend")
-    fig = plot_price_trend(filtered_btc, "Bitcoin Price Trend")
-    st.plotly_chart(fig, use_container_width=True)
+    show_log = st.toggle("Logarithmic price scale", value=False)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=view.index, y=close, name="Close", mode="lines", line=dict(width=2)))
+    fig.add_trace(go.Scatter(x=view.index, y=view["SMA 50"], name="50-day average",
+                             mode="lines", line=dict(width=1.2, dash="dot")))
+    fig.add_trace(go.Scatter(x=view.index, y=view["SMA 200"], name="200-day average",
+                             mode="lines", line=dict(width=1.2, dash="dash")))
+    if show_log:
+        fig.update_yaxes(type="log")
+    style_fig(fig, "Bitcoin close price", "Price (USD)")
+    show(fig)
+
+    st.subheader("Recent data")
+    show_all = st.checkbox("Show all rows in the selected range")
+    table = (view if show_all else view.tail(5))[["Open", "High", "Low", "Close", "Volume"]].reset_index()
+    st.dataframe(
+        table,
+        hide_index=True,
+        column_config={
+            "Date": st.column_config.DatetimeColumn("Date", format="YYYY-MM-DD"),
+            "Open": st.column_config.NumberColumn(format="$%.2f"),
+            "High": st.column_config.NumberColumn(format="$%.2f"),
+            "Low": st.column_config.NumberColumn(format="$%.2f"),
+            "Close": st.column_config.NumberColumn(format="$%.2f"),
+            "Volume": st.column_config.NumberColumn(format="%.0f"),
+        },
+    )
 
     st.markdown(
         """
-        ### Overview
+        ### How to read this
 
-        This chart visualizes Bitcoin's closing price over the selected date range.
-
-        ### Insights
-
-        - The line shows how Bitcoin's price has changed over time.
-        - Sharp upward movements may indicate strong buying pressure.
-        - Sharp downward movements may indicate selling pressure, uncertainty, or broader market weakness.
-        - Long-term trend analysis helps understand market cycles, but it should not be treated as guaranteed prediction.
+        - The solid line is the daily closing price over the selected range.
+        - The 50- and 200-day averages smooth out day-to-day noise. Traders often watch
+          when the shorter average crosses the longer one, but that is a heuristic, not a forecast.
+        - Long-term trends describe market cycles. They do not predict future prices.
         """
     )
 
 
 # ============================================================
-# Exploratory Data Analysis Page
+# Exploratory Data Analysis
 # ============================================================
-elif page == "Exploratory Data Analysis":
-    st.header("Exploratory Data Analysis")
+def eda_volume(view, full):
+    st.subheader("Trading volume")
+    year = year_selector(view, "volume_year")
+    yd = view[view.index.year == year]
+    if yd.empty:
+        st.warning("No data available for the selected year.")
+        return
 
-    analysis_option = st.selectbox(
-        "Select Analysis",
-        [
-            "Volume Analysis",
-            "Yearly Trends",
-            "Quarterly Trends",
-            "Regression Analysis",
-            "Volatility Analysis",
-            "Returns Analysis",
-        ],
+    vol_30 = full["Volume"].rolling(30).mean().reindex(yd.index)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=yd.index, y=yd["Volume"], name="Daily volume", mode="lines"))
+    fig.add_trace(go.Scatter(x=yd.index, y=vol_30, name="30-day average", mode="lines",
+                             line=dict(width=3)))
+    style_fig(fig, f"Bitcoin trading volume, {year}", "Volume")
+    show(fig)
+
+    st.markdown(
+        """
+        Volume shows how much was traded. High volume alongside a large price move suggests
+        conviction; low volume suggests hesitation. The 30-day average uses the full history,
+        so it is not distorted at the start of the year.
+        """
     )
 
-    # --------------------------------------------------------
-    # Volume Analysis
-    # --------------------------------------------------------
-    if analysis_option == "Volume Analysis":
-        st.subheader("Volume Analysis per Year")
 
-        selected_year = st.selectbox("Select Year", available_years)
+def eda_yearly(view):
+    st.subheader("Yearly trends")
+    year = year_selector(view, "yearly_year")
+    yd = view[view.index.year == year]
+    if yd.empty:
+        st.warning("No data available for the selected year.")
+        return
 
-        year_data = btc[btc.index.year == selected_year].copy()
+    fig = go.Figure(go.Scatter(x=yd.index, y=yd["Close"], mode="lines", name="Close"))
+    fig.update_xaxes(rangeslider_visible=True)
+    style_fig(fig, f"Close price, {year}", "Price (USD)")
+    show(fig)
 
-        if year_data.empty:
-            st.warning("No data available for the selected year.")
-        else:
-            fig_volume = px.line(
-                year_data,
-                x=year_data.index,
-                y="Volume",
-                labels={"x": "Date", "Volume": "Trading Volume"},
-                title=f"Bitcoin Volume Analysis for {selected_year}",
-            )
+    # True monthly high/low/open/close (not averages of daily values)
+    monthly = yd.resample("ME").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+    labels = monthly.index.strftime("%b %Y")
 
-            fig_volume.update_layout(
-                plot_bgcolor="black",
-                paper_bgcolor="black",
-                font=dict(color="white"),
-                hovermode="x unified",
-            )
+    fig_range = go.Figure([
+        go.Bar(x=labels, y=monthly["High"], name="Monthly high"),
+        go.Bar(x=labels, y=monthly["Low"], name="Monthly low"),
+    ])
+    fig_range.update_layout(barmode="group")
+    style_fig(fig_range, f"Monthly high and low, {year}", "Price (USD)", x_title="Month")
+    show(fig_range)
 
-            st.plotly_chart(fig_volume, use_container_width=True)
+    fig_oc = go.Figure([
+        go.Bar(x=labels, y=monthly["Open"], name="Month open"),
+        go.Bar(x=labels, y=monthly["Close"], name="Month close"),
+    ])
+    fig_oc.update_layout(barmode="group")
+    style_fig(fig_oc, f"Monthly open and close, {year}", "Price (USD)", x_title="Month")
+    show(fig_oc)
 
-            st.markdown(
-                """
-                ### Volume Analysis
 
-                Trading volume shows how much Bitcoin was traded during a period.
+def eda_quarterly(view):
+    st.subheader("Quarterly candlestick chart")
+    year = year_selector(view, "quarter_year")
+    quarter = st.selectbox("Select quarter", list(QUARTERS))
+    start_m, end_m = QUARTERS[quarter]
 
-                ### Insights
+    qd = view[
+        (view.index.year == year)
+        & (view.index.month >= start_m)
+        & (view.index.month <= end_m)
+    ]
+    if qd.empty:
+        st.warning("No data available for the selected quarter.")
+        return
 
-                - High volume may suggest stronger market activity.
-                - Low volume may suggest reduced interest or market hesitation.
-                - Volume spikes can sometimes appear around major market events.
-                """
-            )
+    fig = go.Figure(go.Candlestick(
+        x=qd.index, open=qd["Open"], high=qd["High"], low=qd["Low"], close=qd["Close"], name="BTC-USD",
+    ))
+    fig.update_xaxes(rangeslider_visible=False)
+    style_fig(fig, f"Bitcoin candlesticks, {quarter} {year}", "Price (USD)")
+    show(fig)
 
-    # --------------------------------------------------------
-    # Yearly Trends
-    # --------------------------------------------------------
-    elif analysis_option == "Yearly Trends":
-        st.subheader("Yearly Trends for Close Prices")
+    st.markdown(
+        """
+        Each candle shows open, high, low and close for one day. Long bodies mean strong
+        directional movement; small bodies with long wicks mean the price swung and came back.
+        """
+    )
 
-        selected_year = st.selectbox("Select Year", available_years)
 
-        year_data = btc[btc.index.year == selected_year].copy()
+def eda_regression(view):
+    st.subheader("Linear trend within a year")
+    year = year_selector(view, "regression_year")
+    yd = view[view.index.year == year]
+    if len(yd) < 3:
+        st.warning("Not enough data in this year for a regression.")
+        return
 
-        if year_data.empty:
-            st.warning("No data available for the selected year.")
-        else:
-            fig_yearly = plot_price_trend(
-                year_data,
-                f"Bitcoin Close Price Trend ({selected_year})",
-            )
+    x = np.arange(len(yd))
+    y = yd["Close"].values
+    fit = stats.linregress(x, y)
+    fitted = fit.intercept + fit.slope * x
 
-            fig_yearly.update_layout(xaxis_rangeslider_visible=True)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Slope (USD per day)", f"{fit.slope:,.2f}")
+    c2.metric("R²", f"{fit.rvalue ** 2:.3f}")
+    c3.metric("p-value (slope)", f"{fit.pvalue:.2g}")
+    c4.metric("Days in sample", f"{len(yd)}")
 
-            st.plotly_chart(fig_yearly, use_container_width=True)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=yd.index, y=y, mode="markers", name="Actual close", marker=dict(size=5)))
+    fig.add_trace(go.Scatter(x=yd.index, y=fitted, mode="lines", name="Linear fit", line=dict(width=3)))
+    style_fig(fig, f"Linear trend, {year}", "Price (USD)")
+    show(fig)
 
-            st.markdown(
-                f"""
-                ### Bitcoin Close Price Trend for {selected_year}
+    st.markdown(
+        """
+        This is an in-sample description of direction, not a forecast. Bitcoin prices are
+        nonlinear and autocorrelated, so a low R² is normal and the p-value is indicative only,
+        because it assumes independent observations.
+        """
+    )
 
-                This line chart shows how Bitcoin's closing price moved throughout {selected_year}.
-                """
-            )
 
-            st.markdown("---")
+def eda_volatility(full, view):
+    st.subheader("Rolling volatility")
+    year = year_selector(view, "volatility_year")
+    window = st.slider("Rolling window (days)", 7, 90, 30, key="volatility_window")
+    yd = view[view.index.year == year]
+    if yd.empty:
+        st.warning("No data available for the selected year.")
+        return
 
-            monthly_averages = year_data.resample("M").mean()
-            monthly_averages["Month"] = monthly_averages.index.strftime("%B %Y")
+    # Rolling on the full series, then sliced: January is not artificially calm or noisy.
+    roll = rolling_volatility(full["Log Return"], window).reindex(yd.index)
+    fig = go.Figure(go.Scatter(x=yd.index, y=roll, mode="lines", name=f"{window}-day volatility"))
+    style_fig(fig, f"Annualised rolling volatility, {year}", "Volatility (annualised)")
+    show(fig)
 
-            fig_high_low = go.Figure()
+    latest_valid = roll.dropna()
+    c1, c2 = st.columns(2)
+    c1.metric("Latest annualised volatility",
+              fmt_pct(latest_valid.iloc[-1] if len(latest_valid) else np.nan, signed=False))
+    c2.metric("Average for the year", fmt_pct(roll.mean(), signed=False))
 
-            fig_high_low.add_trace(
-                go.Bar(
-                    x=monthly_averages["Month"],
-                    y=monthly_averages["High"],
-                    name="High",
-                )
-            )
 
-            fig_high_low.add_trace(
-                go.Bar(
-                    x=monthly_averages["Month"],
-                    y=monthly_averages["Low"],
-                    name="Low",
-                )
-            )
+def eda_returns(full, view):
+    st.subheader("Daily returns")
+    year = year_selector(view, "returns_year")
+    ret = view[view.index.year == year]["Daily Return"].dropna()
+    if len(ret) < 3:
+        st.warning("Not enough data in this year for returns analysis.")
+        return
 
-            fig_high_low.update_layout(
-                barmode="group",
-                title=f"Monthly Average High and Low Prices for {selected_year}",
-                xaxis_title="Month",
-                yaxis_title="Price ($)",
-                legend_title="Price Type",
-                plot_bgcolor="black",
-                paper_bgcolor="black",
-                font=dict(color="white"),
-            )
+    fig = go.Figure(go.Scatter(x=ret.index, y=ret * 100, mode="lines", name="Daily return"))
+    style_fig(fig, f"Daily returns, {year}", "Daily return (%)")
+    show(fig)
 
-            st.plotly_chart(fig_high_low, use_container_width=True)
+    fig_hist = go.Figure(go.Histogram(x=ret * 100, nbinsx=50, name="Daily return"))
+    style_fig(fig_hist, f"Distribution of daily returns, {year}", "Days", x_title="Daily return (%)")
+    show(fig_hist)
 
-            st.markdown(
-                """
-                ### Monthly Average High and Low Prices
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Mean daily return", f"{ret.mean() * 100:.2f}%")
+    c2.metric("Std. deviation", f"{ret.std(ddof=1) * 100:.2f}%")
+    c3.metric("Skewness", f"{stats.skew(ret):.2f}")
+    c4.metric("Excess kurtosis", f"{stats.kurtosis(ret):.2f}")
 
-                This chart compares monthly average high and low prices.
-                It helps show how wide the monthly price range was.
-                """
-            )
+    st.markdown(
+        """
+        Returns are better than raw prices for comparing periods, because they measure change
+        rather than level. Excess kurtosis above zero means extreme days occur more often than a
+        normal distribution would predict, which is typical for crypto.
+        """
+    )
 
-            st.markdown("---")
 
-            fig_open_close = go.Figure()
+def eda_drawdown(view):
+    st.subheader("Drawdown from peak")
+    dd = drawdown_series(view["Close"])
+    trough = dd.idxmin()
 
-            fig_open_close.add_trace(
-                go.Bar(
-                    x=monthly_averages["Month"],
-                    y=monthly_averages["Open"],
-                    name="Open",
-                )
-            )
+    fig = go.Figure(go.Scatter(x=dd.index, y=dd * 100, mode="lines", fill="tozeroy", name="Drawdown"))
+    style_fig(fig, "Drawdown from previous peak", "Drawdown (%)")
+    show(fig)
 
-            fig_open_close.add_trace(
-                go.Bar(
-                    x=monthly_averages["Month"],
-                    y=monthly_averages["Close"],
-                    name="Close",
-                )
-            )
+    c1, c2 = st.columns(2)
+    c1.metric("Max drawdown", fmt_pct(dd.min(), signed=False))
+    c2.metric("Trough date", trough.strftime("%d %b %Y"))
+    st.caption("Peaks are measured within the selected date range.")
 
-            fig_open_close.update_layout(
-                barmode="group",
-                title=f"Monthly Average Open and Close Prices for {selected_year}",
-                xaxis_title="Month",
-                yaxis_title="Price ($)",
-                legend_title="Price Type",
-                plot_bgcolor="black",
-                paper_bgcolor="black",
-                font=dict(color="white"),
-            )
 
-            st.plotly_chart(fig_open_close, use_container_width=True)
+def page_eda(view, full):
+    st.header("Exploratory Data Analysis")
+    option = st.selectbox("Select analysis", EDA_OPTIONS)
 
-            st.markdown(
-                """
-                ### Monthly Average Open and Close Prices
+    if option == "Volume Analysis":
+        eda_volume(view, full)
+    elif option == "Yearly Trends":
+        eda_yearly(view)
+    elif option == "Quarterly Trends":
+        eda_quarterly(view)
+    elif option == "Regression Analysis":
+        eda_regression(view)
+    elif option == "Volatility Analysis":
+        eda_volatility(full, view)
+    elif option == "Returns Analysis":
+        eda_returns(full, view)
+    elif option == "Drawdown Analysis":
+        eda_drawdown(view)
 
-                This chart compares monthly opening and closing price averages.
-                It gives a simple view of whether months generally ended stronger or weaker.
-                """
-            )
 
-    # --------------------------------------------------------
-    # Quarterly Trends
-    # --------------------------------------------------------
-    elif analysis_option == "Quarterly Trends":
-        st.subheader("Quarterly Trends")
-        st.subheader("Candlestick Chart for Quarters")
+# ============================================================
+# Time Series Analysis
+# ============================================================
+def ts_qq(log_returns):
+    st.subheader("QQ plot of log returns")
+    if len(log_returns) < 10:
+        st.warning("Not enough data for a QQ plot.")
+        return
 
-        selected_year = st.selectbox("Select Year", available_years)
+    (osm, osr), (slope, intercept, _) = stats.probplot(log_returns.values, dist="norm")
+    line_x = np.array([osm.min(), osm.max()])
 
-        quarters = {
-            "First Quarter (Jan-Mar)": (1, 3),
-            "Second Quarter (Apr-Jun)": (4, 6),
-            "Third Quarter (Jul-Sep)": (7, 9),
-            "Fourth Quarter (Oct-Dec)": (10, 12),
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=osm, y=osr, mode="markers", name="Log returns", marker=dict(size=4)))
+    fig.add_trace(go.Scatter(x=line_x, y=slope * line_x + intercept, mode="lines", name="Normal reference"))
+    style_fig(fig, "Log returns against a normal distribution", "Observed quantiles",
+              x_title="Theoretical normal quantiles", height=520)
+    show(fig)
+
+    st.markdown(
+        """
+        Points on the diagonal mean the returns look normal. Bending away at the ends means
+        heavy tails: rare, large moves happen more often than a normal distribution allows.
+        This plot uses log returns, because raw prices are never normal.
+        """
+    )
+
+
+def ts_lag(log_returns):
+    st.subheader("Lag plot of log returns")
+    max_lag = min(365, len(log_returns) - 2)
+    if max_lag < 3:
+        st.warning("Not enough data for a lag plot.")
+        return
+
+    lag = st.slider("Lag (days)", 1, max_lag, 1)
+    earlier = log_returns.iloc[:-lag].values
+    later = log_returns.iloc[lag:].values
+
+    fig = go.Figure(go.Scatter(x=earlier, y=later, mode="markers", name=f"Lag {lag}",
+                               marker=dict(size=5, opacity=0.6)))
+    style_fig(fig, f"Return today vs return {lag} day(s) earlier", "Return today",
+              x_title=f"Return {lag} day(s) earlier", height=520)
+    show(fig)
+
+    corr = np.corrcoef(earlier, later)[0, 1]
+    st.metric("Correlation at this lag", f"{corr:.3f}")
+    st.markdown(
+        """
+        A tight diagonal cloud means returns depend on their past. A round cloud around zero
+        means little linear dependence at that lag. Price levels are almost always strongly
+        correlated with their own past, so this plot uses returns instead.
+        """
+    )
+
+
+def ts_acf(log_returns):
+    st.subheader("Autocorrelation of log returns")
+    max_lag = min(365, len(log_returns) // 2)
+    if max_lag < 3:
+        st.warning("Not enough data for an ACF plot.")
+        return
+
+    nlags = st.slider("Number of lags", 2, max_lag, min(90, max_lag))
+    vals, ci = acf(log_returns.values, nlags=nlags, alpha=0.05, fft=True)
+    lags = np.arange(1, nlags + 1)
+    vals = vals[1:]
+    band = ci[1:, 1] - vals  # half-width of the 95% confidence band
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=lags, y=vals, name="Autocorrelation"))
+    fig.add_trace(go.Scatter(x=lags, y=band, mode="lines", line=dict(dash="dash"), name="95% band"))
+    fig.add_trace(go.Scatter(x=lags, y=-band, mode="lines", line=dict(dash="dash"),
+                             showlegend=False))
+    style_fig(fig, "Autocorrelation of daily log returns", "Correlation",
+              x_title="Lag (days)", height=520)
+    show(fig)
+
+    st.markdown(
+        """
+        Bars outside the dashed band are statistically unusual at 95% confidence. With a few
+        outliers, you will often see one or two bars poke out by chance, so look for clusters
+        rather than single spikes.
+        """
+    )
+
+
+def ts_seasonality(close):
+    st.subheader("Seasonal decomposition (log price)")
+    option = st.radio("Seasonality", ["Yearly", "Weekly"], horizontal=True)
+    period = 365 if option == "Yearly" else 7
+
+    daily = np.log(close).asfreq("D").ffill()
+    if len(daily) < 2 * period:
+        st.warning(f"Need at least {2 * period} days for {option.lower()} decomposition. Widen the date range.")
+        return
+
+    dec = seasonal_decompose(daily, model="additive", period=period)
+    names = ["Observed (log price)", "Trend", "Seasonal", "Residual"]
+    parts = [dec.observed, dec.trend, dec.seasonal, dec.resid]
+
+    fig = make_subplots(rows=4, cols=1, shared_xaxes=True, subplot_titles=names, vertical_spacing=0.07)
+    for i, part in enumerate(parts, start=1):
+        fig.add_trace(go.Scatter(x=part.index, y=part.values, mode="lines", showlegend=False), row=i, col=1)
+    style_fig(fig, f"{option} seasonality", None, height=850)
+    show(fig)
+
+    st.markdown(
+        """
+        The model is additive on log prices, which is the same as multiplicative on prices.
+        Seasonal patterns in Bitcoin are weak and unstable, so expect the seasonal panel to
+        be small compared with the residuals.
+        """
+    )
+
+
+def ts_stationarity(close, log_returns):
+    st.subheader("Stationarity: Augmented Dickey-Fuller test")
+    st.markdown(
+        "Null hypothesis: the series has a unit root (it is non-stationary). "
+        "A small p-value favours stationarity."
+    )
+
+    if len(close) < 20 or len(log_returns) < 20:
+        st.warning("Not enough data for the ADF test.")
+        return
+
+    summary = {}
+    pvals = {}
+    for label, series in [("Close price", close), ("Log returns", log_returns)]:
+        res = adfuller(series.values, autolag="AIC")
+        pvals[label] = res[1]
+        summary[label] = {
+            "Test statistic": f"{res[0]:.3f}",
+            "p-value": f"{res[1]:.4f}",
+            "Lags used": f"{res[2]}",
+            "Observations": f"{res[3]}",
+            "Critical value (5%)": f"{res[4]['5%']:.3f}",
         }
 
-        selected_quarter = st.selectbox("Select Quarter", list(quarters.keys()))
+    st.table(pd.DataFrame(summary))
 
-        start_month, end_month = quarters[selected_quarter]
-
-        quarter_data = btc[
-            (btc.index.year == selected_year)
-            & (btc.index.month >= start_month)
-            & (btc.index.month <= end_month)
-        ].copy()
-
-        if quarter_data.empty:
-            st.warning("No data available for the selected quarter.")
+    for label, p in pvals.items():
+        if p <= 0.05:
+            st.success(f"{label}: p = {p:.4f} is at or below 0.05, so the test favours stationarity.")
         else:
-            fig_candle = go.Figure(
-                data=[
-                    go.Candlestick(
-                        x=quarter_data.index,
-                        open=quarter_data["Open"],
-                        high=quarter_data["High"],
-                        low=quarter_data["Low"],
-                        close=quarter_data["Close"],
-                    )
-                ]
-            )
+            st.warning(f"{label}: p = {p:.4f} is above 0.05, so the test cannot reject a unit root.")
 
-            fig_candle.update_layout(
-                title=f"Bitcoin Candlestick Chart - {selected_quarter} {selected_year}",
-                xaxis_title="Date",
-                yaxis_title="Price ($)",
-                xaxis_rangeslider_visible=True,
-                plot_bgcolor="black",
-                paper_bgcolor="black",
-                font=dict(color="white"),
-            )
-
-            st.plotly_chart(fig_candle, use_container_width=True)
-
-            st.markdown(
-                f"""
-                ### Candlestick Chart
-
-                This chart shows Bitcoin's open, high, low, and close prices during
-                {selected_quarter} of {selected_year}.
-
-                ### Insights
-
-                - Candlesticks help show price movement more richly than a simple line chart.
-                - Long candles suggest strong price movement.
-                - Small candles may suggest hesitation or reduced volatility.
-                """
-            )
-
-    # --------------------------------------------------------
-    # Regression Analysis
-    # --------------------------------------------------------
-    elif analysis_option == "Regression Analysis":
-        st.subheader("Simple Linear Trend Analysis")
-
-        selected_year = st.selectbox("Select Year", available_years)
-
-        year_data = btc[btc.index.year == selected_year].copy()
-
-        if len(year_data) <= 1:
-            st.warning("Not enough data available for regression analysis.")
-        else:
-            X, y, predictions, results = run_linear_regression(year_data)
-
-            results_df = pd.DataFrame(
-                {
-                    "Year": [selected_year],
-                    "Coefficient": [results["Coefficient"]],
-                    "Intercept": [results["Intercept"]],
-                    "R-squared": [results["R-squared"]],
-                }
-            )
-
-            st.subheader(f"Regression Results for {selected_year}")
-            st.table(results_df)
-
-            fig, ax = plt.subplots(figsize=(10, 6))
-
-            ax.scatter(X, y, label="Actual Prices")
-            ax.plot(X, predictions, label="Regression Line")
-
-            ax.set_xlabel("Days")
-            ax.set_ylabel("Bitcoin Price ($)")
-            ax.set_title(f"Simple Linear Trend Analysis for {selected_year}")
-            ax.legend()
-            ax.grid(True)
-
-            st.pyplot(fig)
-
-            st.markdown(
-                f"""
-                ### Overview
-
-                This analysis fits a simple linear trend line to Bitcoin's closing prices
-                for {selected_year}.
-
-                ### Important Note
-
-                This is not a full forecasting model. It only shows whether the selected
-                year had an overall upward or downward linear trend.
-
-                Bitcoin price behaviour is usually nonlinear, volatile, and influenced by
-                market sentiment, macroeconomic conditions, regulation, liquidity, and investor behaviour.
-                """
-            )
-
-    # --------------------------------------------------------
-    # Volatility Analysis
-    # --------------------------------------------------------
-    elif analysis_option == "Volatility Analysis":
-        st.subheader("Volatility Analysis")
-
-        selected_year = st.selectbox("Select Year", available_years)
-
-        year_data = btc[btc.index.year == selected_year].copy()
-        year_data["Daily Return"] = year_data["Close"].pct_change()
-
-        volatility_window = st.slider(
-            "Select Rolling Volatility Window",
-            min_value=7,
-            max_value=90,
-            value=30,
-        )
-
-        year_data["Volatility"] = year_data["Daily Return"].rolling(
-            window=volatility_window
-        ).std()
-
-        fig_volatility = px.line(
-            year_data,
-            x=year_data.index,
-            y="Volatility",
-            title=f"Bitcoin Rolling Volatility for {selected_year}",
-        )
-
-        fig_volatility.update_layout(
-            xaxis_title="Date",
-            yaxis_title="Volatility",
-            plot_bgcolor="black",
-            paper_bgcolor="black",
-            font=dict(color="white"),
-            hovermode="x unified",
-        )
-
-        st.plotly_chart(fig_volatility, use_container_width=True)
-
-        st.markdown(
-            """
-            ### Volatility Analysis
-
-            Volatility measures how much Bitcoin's returns fluctuate over time.
-
-            ### Key Points
-
-            - Higher volatility means greater uncertainty and risk.
-            - Lower volatility suggests more stable price movement.
-            - Rolling volatility is useful because market risk changes over time.
-            """
-        )
-
-    # --------------------------------------------------------
-    # Returns Analysis
-    # --------------------------------------------------------
-    elif analysis_option == "Returns Analysis":
-        st.subheader("Returns Analysis")
-
-        selected_year = st.selectbox("Select Year", available_years)
-
-        year_data = btc_with_returns[btc_with_returns.index.year == selected_year].copy()
-
-        if year_data.empty:
-            st.warning("No data available for the selected year.")
-        else:
-            fig_returns = px.line(
-                year_data,
-                x=year_data.index,
-                y="Daily Return",
-                title=f"Bitcoin Daily Returns for {selected_year}",
-            )
-
-            fig_returns.update_layout(
-                xaxis_title="Date",
-                yaxis_title="Daily Return",
-                plot_bgcolor="black",
-                paper_bgcolor="black",
-                font=dict(color="white"),
-                hovermode="x unified",
-            )
-
-            st.plotly_chart(fig_returns, use_container_width=True)
-
-            fig_hist = px.histogram(
-                year_data.dropna(),
-                x="Daily Return",
-                nbins=50,
-                title=f"Distribution of Bitcoin Daily Returns for {selected_year}",
-            )
-
-            fig_hist.update_layout(
-                xaxis_title="Daily Return",
-                yaxis_title="Frequency",
-                plot_bgcolor="black",
-                paper_bgcolor="black",
-                font=dict(color="white"),
-            )
-
-            st.plotly_chart(fig_hist, use_container_width=True)
-
-            st.markdown(
-                """
-                ### Returns Analysis
-
-                Returns are often more useful than raw prices in financial analysis.
-
-                ### Why Returns Matter
-
-                - They show percentage change rather than absolute price level.
-                - They help compare different time periods more fairly.
-                - They are commonly used in risk, volatility, and portfolio analysis.
-                """
-            )
+    st.markdown(
+        """
+        The usual result: prices fail the test and returns pass it. That is why most
+        quantitative work models returns rather than prices.
+        """
+    )
 
 
-# ============================================================
-# Time Series Analysis Page
-# ============================================================
-elif page == "Time Series Analysis":
+def page_timeseries(view):
     st.header("Time Series Analysis")
+    option = st.selectbox("Select analysis", TS_OPTIONS)
 
-    ts_option = st.selectbox(
-        "Select Time Series Analysis",
-        [
-            "QQ Plot",
-            "Lag Plot",
-            "ACF Plot",
-            "Seasonality",
-            "Stationarity",
-        ],
-    )
+    close = view["Close"].dropna()
+    log_returns = view["Log Return"].dropna()
 
-    start_date_ts = st.date_input(
-        "Select Start Date",
-        value=btc.index.min().date(),
-        key="ts_start_date",
-    )
-
-    ts_data = btc.loc[pd.to_datetime(start_date_ts):].copy()
-
-    if ts_data.empty:
-        st.warning("No data available from the selected start date.")
-        st.stop()
-
-    # --------------------------------------------------------
-    # QQ Plot
-    # --------------------------------------------------------
-    if ts_option == "QQ Plot":
-        st.subheader("QQ Plot Results")
-
-        fig, ax = plt.subplots(figsize=(8, 6))
-        stats.probplot(ts_data["Close"].dropna(), plot=ax)
-        ax.set_title("QQ Plot of Bitcoin Closing Prices")
-
-        st.pyplot(fig)
-
-        st.markdown(
-            """
-            ### QQ Plot Summary
-
-            A QQ plot compares the distribution of Bitcoin prices with a normal distribution.
-
-            ### Interpretation
-
-            - If the points follow the diagonal line closely, the data is approximately normal.
-            - If the points deviate strongly, the data is not normally distributed.
-            - Financial price data often does not follow a perfect normal distribution.
-            """
-        )
-
-    # --------------------------------------------------------
-    # Lag Plot
-    # --------------------------------------------------------
-    elif ts_option == "Lag Plot":
-        st.subheader("Lag Plot Results")
-
-        lag = st.slider(
-            "Select Lag Value",
-            min_value=1,
-            max_value=365,
-            value=1,
-        )
-
-        lag_data = ts_data.copy()
-        lag_data[f"Lag_{lag}"] = lag_data["Close"].shift(lag)
-        lag_data = lag_data.dropna()
-
-        fig, ax = plt.subplots(figsize=(8, 6))
-
-        ax.scatter(
-            lag_data["Close"],
-            lag_data[f"Lag_{lag}"],
-            edgecolors="k",
-        )
-
-        ax.set_xlabel("Close")
-        ax.set_ylabel(f"Lagged Close Price: Lag {lag}")
-        ax.set_title(f"Lag Plot for Bitcoin Close Price - Lag {lag}")
-
-        st.pyplot(fig)
-
-        st.markdown(
-            f"""
-            ### Lag Plot Summary
-
-            This plot compares Bitcoin's current closing price with its value from {lag}
-            previous time step(s).
-
-            ### Interpretation
-
-            - A clear pattern suggests autocorrelation.
-            - A random scatter suggests weak relationship at that lag.
-            - Autocorrelation helps reveal time-based dependency in the data.
-            """
-        )
-
-    # --------------------------------------------------------
-    # ACF Plot
-    # --------------------------------------------------------
-    elif ts_option == "ACF Plot":
-        st.subheader("ACF Plot Results")
-
-        num_lags = st.slider(
-            "Select Number of Lags",
-            min_value=1,
-            max_value=365,
-            value=90,
-        )
-
-        close_series = ts_data["Close"].dropna()
-
-        fig, ax = plt.subplots(figsize=(12, 6))
-        plot_acf(close_series, lags=num_lags, zero=False, ax=ax)
-        ax.set_title(f"ACF Plot of Bitcoin Close Price - Lags = {num_lags}")
-
-        st.pyplot(fig)
-
-        st.markdown(
-            """
-            ### ACF Plot Summary
-
-            The Autocorrelation Function plot shows how strongly current values relate
-            to past values.
-
-            ### Interpretation
-
-            - Large spikes suggest meaningful autocorrelation.
-            - Bars outside the confidence interval may be statistically significant.
-            - ACF is useful when selecting time series forecasting models.
-            """
-        )
-
-    # --------------------------------------------------------
-    # Seasonality
-    # --------------------------------------------------------
-    elif ts_option == "Seasonality":
-        st.subheader("Seasonal Decomposition")
-
-        seasonality_option = st.radio(
-            "Select Seasonality Option",
-            [
-                "Yearly Seasonality",
-                "Weekly Seasonality",
-            ],
-        )
-
-        close_series = ts_data["Close"].copy()
-        close_series = close_series.asfreq("D")
-        close_series = close_series.ffill()
-
-        if seasonality_option == "Yearly Seasonality":
-            period = 365
-            title = "Yearly Seasonality"
-        else:
-            period = 7
-            title = "Weekly Seasonality"
-
-        if len(close_series) < period * 2:
-            st.warning(
-                "Not enough data for this seasonal decomposition. "
-                "Select an earlier start date or choose weekly seasonality."
-            )
-        else:
-            decomposition = seasonal_decompose(
-                close_series,
-                model="multiplicative",
-                period=period,
-            )
-
-            fig, axes = plt.subplots(4, 1, figsize=(12, 9), sharex=True)
-
-            axes[0].plot(decomposition.observed)
-            axes[0].set_ylabel("Observed")
-
-            axes[1].plot(decomposition.trend)
-            axes[1].set_ylabel("Trend")
-
-            axes[2].plot(decomposition.seasonal)
-            axes[2].set_ylabel("Seasonal")
-
-            axes[3].plot(decomposition.resid)
-            axes[3].set_ylabel("Residual")
-
-            fig.suptitle(f"Bitcoin Seasonal Decomposition - {title}", fontsize=16)
-            plt.tight_layout()
-
-            st.pyplot(fig)
-
-            st.markdown(
-                f"""
-                ### {title} Decomposition Summary
-
-                Seasonal decomposition separates the time series into:
-
-                - **Observed**: the original Bitcoin price series.
-                - **Trend**: the long-term direction.
-                - **Seasonal**: repeating pattern.
-                - **Residual**: unexplained movement after trend and seasonality are removed.
-                """
-            )
-
-    # --------------------------------------------------------
-    # Stationarity
-    # --------------------------------------------------------
-    elif ts_option == "Stationarity":
-        st.subheader("Stationarity Results - Augmented Dickey-Fuller Test")
-
-        close_series = ts_data["Close"].dropna()
-
-        result = adfuller(close_series)
-
-        test_statistic = result[0]
-        p_value = result[1]
-        lags_used = result[2]
-        observations_used = result[3]
-        critical_values = result[4]
-
-        st.write(f"Test Statistic: {test_statistic}")
-        st.write(f"P-Value: {p_value}")
-        st.write(f"Lags Used: {lags_used}")
-        st.write(f"Number of Observations Used: {observations_used}")
-
-        st.write("Critical Values:")
-        for key, value in critical_values.items():
-            st.write(f"{key}: {value}")
-
-        alpha = 0.05
-
-        st.subheader("Stationarity Assessment")
-
-        if p_value <= alpha:
-            st.success(
-                f"P-value ({p_value:.5f}) is less than or equal to {alpha}. "
-                "The data is likely stationary. Reject the null hypothesis."
-            )
-        else:
-            st.warning(
-                f"P-value ({p_value:.5f}) is greater than {alpha}. "
-                "The data is likely not stationary. Fail to reject the null hypothesis."
-            )
-
-        st.markdown(
-            """
-            ### ADF Test Interpretation
-
-            The Augmented Dickey-Fuller test checks whether a time series is stationary.
-
-            - **Null hypothesis**: the series is not stationary.
-            - **Alternative hypothesis**: the series is stationary.
-
-            Bitcoin prices are often non-stationary because the price level changes over time.
-            In many financial models, analysts use returns or differenced prices instead of raw prices.
-            """
-        )
+    if option == "QQ Plot":
+        ts_qq(log_returns)
+    elif option == "Lag Plot":
+        ts_lag(log_returns)
+    elif option == "ACF Plot":
+        ts_acf(log_returns)
+    elif option == "Seasonality":
+        ts_seasonality(close)
+    elif option == "Stationarity":
+        ts_stationarity(close, log_returns)
 
 
 # ============================================================
-# Models Page
+# Models
 # ============================================================
-elif page == "Models":
+def page_models(view):
     st.header("Models")
-
-    model_option = st.selectbox(
-        "Select Model",
-        [
-            "Moving Average Baseline",
-            "Simple Linear Regression",
-        ],
+    st.markdown(
+        "Each model forecasts forward from a cut-off date, then is scored on prices it never saw. "
+        "Scoring on unseen data is what separates a real test from a curve fitted to the past."
     )
 
-    selected_year = st.selectbox("Select Year", available_years)
+    close = view["Close"]
+    max_horizon = min(180, len(close) // 3)
+    if max_horizon < 8:
+        st.warning("Select a date range of at least about 3 weeks to run the models.")
+        return
 
-    model_data = btc[btc.index.year == selected_year].copy()
+    horizon = st.slider("Forecast horizon (days)", 7, max_horizon, min(30, max_horizon))
+    train = close.iloc[:-horizon]
+    test = close.iloc[-horizon:]
+    window = st.slider("Moving average window (days)", 2, min(120, len(train)), min(30, len(train)))
 
-    if model_data.empty:
-        st.warning("No data available for the selected year.")
-        st.stop()
+    steps = np.arange(1, horizon + 1)
+    last = train.iloc[-1]
+    drift = (train.iloc[-1] - train.iloc[0]) / (len(train) - 1)
+    slope, intercept = np.polyfit(np.arange(len(train)), train.values, 1)
+    t_test = len(train) + steps - 1
 
-    # --------------------------------------------------------
-    # Moving Average Baseline
-    # --------------------------------------------------------
-    if model_option == "Moving Average Baseline":
-        st.subheader("Moving Average Baseline Model")
+    forecasts = {
+        "Naive (last close)": np.full(horizon, last),
+        f"{window}-day moving average": np.full(horizon, train.iloc[-window:].mean()),
+        "Drift (average daily change)": last + drift * steps,
+        "Linear trend": slope * t_test + intercept,
+    }
 
-        window = st.slider(
-            "Select Moving Average Window",
-            min_value=7,
-            max_value=120,
-            value=30,
-        )
+    actual = test.values
+    rows = []
+    for name, pred in forecasts.items():
+        err = actual - pred
+        rows.append({
+            "Model": name,
+            "MAE ($)": np.mean(np.abs(err)),
+            "RMSE ($)": np.sqrt(np.mean(err ** 2)),
+            "MAPE (%)": np.mean(np.abs(err / actual)) * 100,
+        })
+    scores = pd.DataFrame(rows).sort_values("RMSE ($)").reset_index(drop=True)
 
-        ma_data = moving_average_forecast(model_data, window=window)
+    st.subheader("Holdout scores")
+    st.dataframe(
+        scores.style.format({"MAE ($)": "${:,.0f}", "RMSE ($)": "${:,.0f}", "MAPE (%)": "{:.2f}%"}),
+        hide_index=True,
+    )
+    st.success(f"Lowest RMSE on this holdout: {scores.loc[0, 'Model']}.")
+    st.caption(
+        "One holdout window is a single test, so a model that wins here may lose on another period. "
+        "The naive forecast is the benchmark to beat, and it is hard to beat for Bitcoin."
+    )
 
-        fig = go.Figure()
+    context_start = max(0, len(train) - 3 * horizon)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=train.index[context_start:], y=train.values[context_start:],
+                             name="Training data", mode="lines", line=dict(width=2)))
+    fig.add_trace(go.Scatter(x=test.index, y=actual, name="Actual (holdout)", mode="lines",
+                             line=dict(width=3)))
+    for name, pred in forecasts.items():
+        fig.add_trace(go.Scatter(x=test.index, y=pred, name=name, mode="lines", line=dict(dash="dot")))
+    style_fig(fig, "Forecasts vs actual prices", "Price (USD)", height=520)
+    show(fig)
 
-        fig.add_trace(
-            go.Scatter(
-                x=ma_data.index,
-                y=ma_data["Close"],
-                mode="lines",
-                name="Actual Close Price",
-            )
-        )
+    st.markdown(
+        """
+        ### Adding stronger models
 
-        fig.add_trace(
-            go.Scatter(
-                x=ma_data.index,
-                y=ma_data[f"MA_{window}"],
-                mode="lines",
-                name=f"{window}-Day Moving Average",
-            )
-        )
+        The forecasts are a dictionary, so ARIMA, Prophet or a gradient-boosting model with lag
+        features can be added as one more entry. Add it, and keep the naive baseline in the
+        table so the comparison stays honest.
+        """
+    )
 
-        fig.update_layout(
-            title=f"Bitcoin Moving Average Baseline for {selected_year}",
-            xaxis_title="Date",
-            yaxis_title="Price ($)",
-            plot_bgcolor="black",
-            paper_bgcolor="black",
-            font=dict(color="white"),
-            hovermode="x unified",
-        )
 
-        st.plotly_chart(fig, use_container_width=True)
+# ============================================================
+# Router
+# ============================================================
+if page == "Home":
+    page_home(view, full)
+elif page == "Exploratory Data Analysis":
+    page_eda(view, full)
+elif page == "Time Series Analysis":
+    page_timeseries(view)
+elif page == "Models":
+    page_models(view)
 
-        st.markdown(
-            """
-            ### Moving Average Baseline
-
-            A moving average smooths price movement by averaging recent values.
-
-            ### Why It Is Useful
-
-            - It helps reduce short-term noise.
-            - It shows the general trend direction.
-            - It provides a simple baseline before using advanced models.
-
-            This is not a strong predictive model, but it is useful for comparison.
-            """
-        )
-
-    # --------------------------------------------------------
-    # Simple Linear Regression
-    # --------------------------------------------------------
-    elif model_option == "Simple Linear Regression":
-        st.subheader("Simple Linear Regression Model")
-
-        if len(model_data) <= 1:
-            st.warning("Not enough data for regression.")
-        else:
-            X, y, predictions, results = run_linear_regression(model_data)
-
-            results_df = pd.DataFrame(
-                {
-                    "Metric": ["Coefficient", "Intercept", "R-squared"],
-                    "Value": [
-                        results["Coefficient"],
-                        results["Intercept"],
-                        results["R-squared"],
-                    ],
-                }
-            )
-
-            st.table(results_df)
-
-            fig, ax = plt.subplots(figsize=(10, 6))
-
-            ax.scatter(X, y, label="Actual Prices")
-            ax.plot(X, predictions, label="Regression Line")
-
-            ax.set_xlabel("Days")
-            ax.set_ylabel("Bitcoin Close Price ($)")
-            ax.set_title(f"Simple Linear Regression for {selected_year}")
-            ax.legend()
-            ax.grid(True)
-
-            st.pyplot(fig)
-
-            st.markdown(
-                """
-                ### Model Explanation
-
-                This model uses time steps to estimate Bitcoin closing price.
-
-                ### Important Warning
-
-                This is a simple educational model. Bitcoin price prediction requires
-                more advanced approaches because the market is volatile, nonlinear,
-                and affected by external events.
-
-                Better future improvements may include:
-
-                - ARIMA
-                - SARIMA
-                - Prophet
-                - XGBoost with lag features
-                - LSTM neural networks
-                - Risk-adjusted performance metrics
-                """
-            )
+st.divider()
+st.caption("Data: Yahoo Finance via yfinance. For education and research only, not financial advice.")
